@@ -1,4 +1,4 @@
--- pp.nvim — public API.
+-- pp.nvim — public API (requires Neovim >= 0.13).
 --
 --   require('pp').setup(opts)                       configure (picker, prompts)
 --   require('pp').switch_project_in_new_tab()       (:PpProject)
@@ -26,7 +26,6 @@ end
 
 --- Data layer re-exports (for advanced users / scripting).
 M.projects = projects.list
-M.fresh_projects = projects.fresh
 M.reindex = projects.reindex
 M.clear = projects.clear
 
@@ -50,7 +49,7 @@ local function open_files(path)
 end
 
 -- ---------------------------------------------------------------------------
--- Native cdylib build (lazy.nvim `build` hook, `:PpBuild`)
+-- Native cdylib build (lazy.nvim `build` hook, vim.pack, `:PpBuild`)
 -- ---------------------------------------------------------------------------
 
 local function plugin_root()
@@ -72,38 +71,30 @@ local function cdylib_name()
 end
 
 --- Build the FFI cdylib with `-C target-cpu=native` and install it into
---- `<plugin>/build/`. Blocks until done so lazy.nvim's build hook can rely on
---- it:
----
----   { 'zerosign/pp', build = function() require('pp').build_native() end }
----
---- The result is tuned for the build machine and is not portable to other
---- CPUs — the right tradeoff for a per-machine plugin install. Requires a
---- Rust toolchain (`cargo`) on PATH.
+--- `<plugin>/build/`. Blocks until done so package-manager build hooks can rely
+--- on it. Requires a Rust toolchain (`cargo`) on PATH.
 function M.build_native()
   local root = plugin_root()
   local name = cdylib_name()
-  local stderr = {}
-  local job = vim.fn.jobstart({ 'cargo', 'build', '-p', 'pp-nvim', '--release' }, {
-    cwd = root,
-    env = { RUSTFLAGS = '-C target-cpu=native' },
-    stderr_buffered = true,
-    on_stderr = function(_, data)
-      for _, line in ipairs(data or {}) do
-        stderr[#stderr + 1] = line
-      end
-    end,
-  })
-  if job <= 0 then
+  local ok, result = pcall(function()
+    return vim
+      .system({ 'cargo', 'build', '-p', 'pp-nvim', '--release' }, {
+        cwd = root,
+        env = { RUSTFLAGS = '-C target-cpu=native' },
+      })
+      :wait()
+  end)
+  if not ok then
     util.notify('pp.nvim: could not start cargo (is Rust on your PATH?)', vim.log.levels.ERROR)
     return
   end
-  if vim.fn.jobwait({ job })[1] ~= 0 then
-    util.notify('pp.nvim build failed: ' .. table.concat(stderr, '\n'), vim.log.levels.ERROR)
+  if result.code ~= 0 then
+    util.notify('pp.nvim build failed: ' .. (result.stderr or ''), vim.log.levels.ERROR)
     return
   end
+
   local build_dir = vim.fs.joinpath(root, 'build')
-  vim.fn.mkdir(build_dir, 'p')
+  vim.fs.mkdir(build_dir, { parents = true })
   local ok_copy, copied = pcall(
     vim.uv.fs_copyfile,
     vim.fs.joinpath(root, 'target', 'release', name),
@@ -123,7 +114,7 @@ local function open_in_tab(path)
   if not path or path == '' then
     return
   end
-  local target = vim.fs.normalize(vim.fn.expand(path))
+  local target = util.expand_path(path)
   -- Schedule so any picker window closes cleanly first.
   vim.schedule(function()
     for _, tabpage in ipairs(vim.api.nvim_list_tabpages()) do
@@ -136,8 +127,8 @@ local function open_in_tab(path)
       end
     end
 
-    vim.cmd('tabnew')
-    vim.cmd('tcd ' .. vim.fn.fnameescape(target))
+    vim.api.nvim_open_tabpage(0, true, {})
+    vim.cmd.tcd({ target, magic = { file = false } })
     open_files(target)
     util.notify('Opened workspace: ' .. vim.fs.basename(target))
   end)
@@ -170,9 +161,9 @@ function M.switch_project()
       if not path or path == '' then
         return
       end
-      local target = vim.fs.normalize(vim.fn.expand(path))
+      local target = util.expand_path(path)
       vim.schedule(function()
-        vim.cmd('tcd ' .. vim.fn.fnameescape(target))
+        vim.cmd.tcd({ target, magic = { file = false } })
         open_files(target)
       end)
     end,

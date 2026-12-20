@@ -18,6 +18,8 @@ M.defaults = {
 
   -- FFI float picker options
   lib_path = nil, -- nil -> <plugin>/build/libpp_nvim.so
+  border = nil, -- float border style (nil -> vim.o.winborder if set, else 'rounded')
+  winblend = nil, -- optional float transparency (0..100)
   default_mode = 'substring', -- substring | fuzzy | prefix | subseq (see `:PpSearch`)
   fuzzy_distance = 2, -- max edits for fuzzy mode
   max_results = 200, -- results rendered per keystroke

@@ -2,10 +2,6 @@
 //! search functions to Neovim (`pp_search`, `pp_string_free`, `pp_refresh`),
 //! called from `LuaJIT` via `ffi.load`.
 
-pub use pp::{
-    Config, Error, Result, cache_db_path, cache_paths, get_cache_path, get_config_path, load_config,
-};
-
 /// FFI bridge for Neovim.
 ///
 /// The memmapped [`pp::Cache`] is held in a process-global `RwLock` so
@@ -15,7 +11,7 @@ pub use pp::{
 /// reindex performed by another process (`pp index` or `:PpIndex`) is picked up
 /// automatically.
 pub mod ffi {
-    use super::Result;
+    use pp::Result;
     use std::ffi::{CStr, CString, c_char};
     use std::fs;
     use std::sync::{OnceLock, PoisonError, RwLock};

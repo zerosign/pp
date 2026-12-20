@@ -33,9 +33,7 @@ mod test_support;
 pub use cache::{
     Cache, IndexStats, RebuildReason, get_repos, get_repos_with, open_repos, reindex, write_cache,
 };
-pub use config::{
-    Config, cache_db_path, cache_paths, get_cache_path, get_config_path, load_config,
-};
+pub use config::{Config, cache_db_path, load_config};
 pub use error::{Error, Result};
 pub use scan::scan_repos;
-pub use search::{SearchMode, basename, search_matches};
+pub use search::{SearchMode, search_matches};

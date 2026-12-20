@@ -118,27 +118,12 @@ fn xdg_dir(proj_dir: fn(&ProjectDirs) -> &Path, fallback_leaf: &str) -> Option<P
         .or_else(|| UserDirs::new().map(|dirs| dirs.home_dir().join(fallback_leaf).join("pp")))
 }
 
-/// XDG config directory for pp.
-#[must_use]
-pub fn get_config_path() -> Option<PathBuf> {
+fn get_config_path() -> Option<PathBuf> {
     xdg_dir(ProjectDirs::config_dir, ".config")
 }
 
-/// XDG cache directory for pp.
-#[must_use]
-pub fn get_cache_path() -> Option<PathBuf> {
+fn get_cache_path() -> Option<PathBuf> {
     xdg_dir(ProjectDirs::cache_dir, ".cache")
-}
-
-/// Resolve the cache directory and the cache file path.
-///
-/// # Errors
-///
-/// Returns [`Error::CacheDirUnavailable`] when the cache directory cannot be
-/// determined from the environment.
-pub fn cache_paths() -> Result<(PathBuf, PathBuf)> {
-    let cache_dir = get_cache_path().ok_or(Error::CacheDirUnavailable)?;
-    Ok((cache_dir.clone(), cache_dir.join("pp.cache")))
 }
 
 /// Resolve the default cache file path (`$XDG_CACHE_HOME/pp/pp.cache`).
@@ -148,8 +133,9 @@ pub fn cache_paths() -> Result<(PathBuf, PathBuf)> {
 /// Returns [`Error::CacheDirUnavailable`] when the cache directory cannot be
 /// determined from the environment.
 pub fn cache_db_path() -> Result<PathBuf> {
-    let (_, db_path) = cache_paths()?;
-    Ok(db_path)
+    get_cache_path()
+        .map(|dir| dir.join("pp.cache"))
+        .ok_or(Error::CacheDirUnavailable)
 }
 
 /// Expand `~` and anchor relative paths to `home`.

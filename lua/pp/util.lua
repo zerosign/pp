@@ -3,10 +3,6 @@
 local M = {}
 
 --- `vim.notify` that is safe in fast-event contexts.
---
--- `vim.system` callbacks can fire while nvim is blocked (e.g. inside
--- `vim.wait`, which the data layer relies on), and `nvim_echo` is forbidden
--- there. Deferring through `vim.schedule` sidesteps that.
 function M.notify(msg, level)
   if vim.in_fast_event() then
     vim.schedule(function()
@@ -15,6 +11,23 @@ function M.notify(msg, level)
   else
     vim.notify(msg, level or vim.log.levels.INFO)
   end
+end
+
+--- Expand `~`/relative paths and normalize separators.
+function M.expand_path(path)
+  return vim.fs.normalize(vim.fs.abspath(path))
+end
+
+--- Whether `path` exists as a directory.
+function M.is_dir(path)
+  local stat = path and vim.uv.fs_stat(path)
+  return stat ~= nil and stat.type == 'directory'
+end
+
+--- Whether `path` exists as a readable non-directory entry.
+function M.is_file(path)
+  local stat = path and vim.uv.fs_stat(path)
+  return stat ~= nil and stat.type ~= 'directory'
 end
 
 --- Resolve the normalized project root for `buf` (default 0):
@@ -40,14 +53,7 @@ function M.project_root(buf)
   if buf_name ~= '' then
     return vim.fs.normalize(vim.fs.dirname(buf_name))
   end
-  return vim.fs.normalize(vim.fn.getcwd())
-end
-
---- Picker-agnostic selection helper: defers to `vim.ui.select` (just like
---- `picker.lua`), which the user's UI provider (snacks, fzf-lua, telescope, ...)
---- or Neovim's built-in handles without hardcoding any third-party plugin.
-function M.select(items, opts, on_choice)
-  vim.ui.select(items, opts, on_choice)
+  return vim.fs.normalize(vim.uv.cwd() or vim.fn.getcwd())
 end
 
 return M

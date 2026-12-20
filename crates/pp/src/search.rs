@@ -81,9 +81,6 @@ impl From<BasenameRank> for u8 {
 }
 
 impl SearchMode {
-    /// The default number of edits allowed for [`SearchMode::Fuzzy`].
-    pub const DEFAULT_FUZZY_DISTANCE: u32 = 2;
-
     /// Map an integer FFI mode code (`0..=3`) into a [`SearchMode`],
     /// defaulting unknown codes to [`SearchMode::Substring`].
     #[must_use]
@@ -116,8 +113,7 @@ impl SearchMode {
 }
 
 /// The last path component of `path`, or the whole string when there is none.
-#[must_use]
-pub fn basename(path: &str) -> &str {
+fn basename(path: &str) -> &str {
     Path::new(path)
         .file_name()
         .and_then(|name| name.to_str())

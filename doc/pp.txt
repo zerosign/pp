@@ -7,7 +7,8 @@ CONTENTS                                                         *pp-contents*
     2. Commands ............................................ |pp-commands|
     3. Functions ........................................... |pp-functions|
     4. Configuration ....................................... |pp-configuration|
-    5. Native FFI Build .................................... |pp-ffi|
+    5. Highlights .......................................... |pp-highlights|
+    6. Native FFI Build .................................... |pp-ffi|
 
 ==============================================================================
 1. Introduction                                              *pp-introduction*
@@ -93,9 +94,26 @@ Field                   Default                 Description ~
 `max_results`           `200`                   Max results rendered per keystroke
 `debounce_ms`           `25`                    Search debounce delay (ms)
 `lib_path`              `nil`                   Custom path to `libpp_nvim.so` (nil auto-detects)
+`border`                `nil`                   Float border style (nil -> `'winborder'` or `"rounded"`)
+`winblend`              `nil`                   Optional float transparency (`0..100`)
 
 ==============================================================================
-5. Native FFI Build                                                 *pp-ffi*
+5. Highlights                                                  *pp-highlights*
+
+All picker highlight groups are defined with `default = true` and re-linked on
+`ColorScheme`, so colorschemes or user overrides take precedence:
+
+Group                   Default Link            Element ~
+`PpNormal`              `NormalFloat`           Floating picker background/text
+`PpBorder`              `FloatBorder`           Floating window border
+`PpTitle`               `FloatTitle`            Floating window title
+`PpFooter`              `FloatFooter`           Footer key hints and match mode
+`PpPrompt`              `Comment`               Inline prompt virtual text
+`PpSelection`           `Visual`                Selected result row
+`PpMuted`               `Comment`               `(no matches)` empty-state row
+
+==============================================================================
+6. Native FFI Build                                                 *pp-ffi*
 
 `pp.nvim` achieves instant search UI responsiveness by executing fuzzy path
 matching directly in Rust via LuaJIT FFI.

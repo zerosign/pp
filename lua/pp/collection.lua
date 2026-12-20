@@ -40,10 +40,7 @@ end
 
 local function save_entries(root, entries)
   local file = collection_file(root)
-  local dir = vim.fs.dirname(file)
-  if vim.fn.isdirectory(dir) == 0 then
-    vim.fn.mkdir(dir, 'p')
-  end
+  vim.fs.mkdir(vim.fs.dirname(file), { parents = true })
   local f = io.open(file, 'w')
   if f then
     f:write(vim.json.encode(entries))
@@ -70,7 +67,7 @@ end
 --- unrelated workspace tabs).
 local function goto_entry(root, entry, opener)
   local abs_path = resolve_entry_path(root, entry.path)
-  if vim.fn.filereadable(abs_path) == 0 then
+  if not util.is_file(abs_path) then
     util.notify('Bookmark file not found: ' .. abs_path, vim.log.levels.ERROR)
     return
   end
@@ -164,6 +161,10 @@ function M.pick()
     })
   end
 
+  local function open_bookmark(p)
+    vim.cmd.edit({ p, magic = { file = false } })
+  end
+
   local ok, snacks = pcall(require, 'snacks')
   if ok and snacks.picker then
     snacks.picker({
@@ -175,48 +176,22 @@ function M.pick()
       confirm = function(picker, item)
         picker:close()
         if item and item.entry then
-          goto_entry(root, item.entry, function(p)
-            vim.cmd.edit(vim.fn.fnameescape(p))
-          end)
+          goto_entry(root, item.entry, open_bookmark)
         end
       end,
     })
   else
-    util.select(items, {
+    vim.ui.select(items, {
       prompt = 'Collection (' .. vim.fs.basename(root) .. ')> ',
       format_item = function(item)
         return item.text
       end,
     }, function(item)
       if item and item.entry then
-        goto_entry(root, item.entry, function(p)
-          vim.cmd.edit(vim.fn.fnameescape(p))
-        end)
+        goto_entry(root, item.entry, open_bookmark)
       end
     end)
   end
 end
-
---- Delete a bookmark entry from the current project's collection.
-function M.delete_entry(entry, root)
-  root = root or util.project_root(0)
-  local target_abs = resolve_entry_path(root, entry.path)
-  local entries = load_entries(root)
-  for i, e in ipairs(entries) do
-    if
-      resolve_entry_path(root, e.path) == target_abs
-      and (e.start or 0) == (entry.start or 0)
-      and (e['end'] or 0) == (entry['end'] or 0)
-    then
-      table.remove(entries, i)
-      save_entries(root, entries)
-      util.notify(string.format('Bookmark deleted (%d remaining)', #entries), vim.log.levels.INFO)
-      return
-    end
-  end
-  util.notify('Bookmark not found', vim.log.levels.WARN)
-end
-
-M.toggle = M.pick
 
 return M

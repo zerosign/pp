@@ -52,7 +52,7 @@ local function resolve_lib_path()
   }
   for i = 1, #candidates do
     local path = candidates[i]
-    if path and vim.fn.filereadable(path) == 1 then
+    if path and util.is_file(path) then
       return path
     end
   end
@@ -159,12 +159,25 @@ local NS_PROMPT = vim.api.nvim_create_namespace('pp-prompt')
 -- the window-scoped WinClosed hook does not; clearing the group in reset_state
 -- frees both in one shot, and `clear = true` makes re-load idempotent.
 local AUG = vim.api.nvim_create_augroup('pp_picker', { clear = true })
+local HL_AUG = vim.api.nvim_create_augroup('pp_highlights', { clear = true })
 
--- Selection highlight. Linked to Visual so it follows the active colorscheme;
--- a colorscheme that defines PpSelection itself takes precedence.
-if vim.tbl_isempty(vim.api.nvim_get_hl(0, { name = 'PpSelection' })) then
-  vim.api.nvim_set_hl(0, 'PpSelection', { link = 'Visual' })
+-- Themeable highlight groups (`default = true` so colorschemes take precedence).
+-- Re-applied on `ColorScheme` because `:colorscheme` clears highlights.
+local function setup_highlights()
+  vim.api.nvim_set_hl(0, 'PpNormal', { link = 'NormalFloat', default = true })
+  vim.api.nvim_set_hl(0, 'PpBorder', { link = 'FloatBorder', default = true })
+  vim.api.nvim_set_hl(0, 'PpTitle', { link = 'FloatTitle', default = true })
+  vim.api.nvim_set_hl(0, 'PpFooter', { link = 'FloatFooter', default = true })
+  vim.api.nvim_set_hl(0, 'PpPrompt', { link = 'Comment', default = true })
+  vim.api.nvim_set_hl(0, 'PpSelection', { link = 'Visual', default = true })
+  vim.api.nvim_set_hl(0, 'PpMuted', { link = 'Comment', default = true })
 end
+
+setup_highlights()
+vim.api.nvim_create_autocmd('ColorScheme', {
+  group = HL_AUG,
+  callback = setup_highlights,
+})
 
 local state = {
   buf = nil,
@@ -278,6 +291,12 @@ local function render()
       end_row = row,
       end_col = #results[state.cursor] + 2,
       hl_group = 'PpSelection',
+    })
+  else
+    vim.api.nvim_buf_set_extmark(state.buf, NS, 1, 0, {
+      end_row = 1,
+      end_col = #view[1],
+      hl_group = 'PpMuted',
     })
   end
 end
@@ -429,10 +448,6 @@ local function accept()
   end
 end
 
-local function cancel()
-  close_float()
-end
-
 -- Hoisted action closures so open_float never allocates fresh closures per open.
 local function move_next()
   move_selection(1)
@@ -479,6 +494,12 @@ local function open_float(opts)
   -- Buffer-local -1 opts out entirely, dropping that per-keystroke work.
   vim.bo[buf].undolevels = -1
 
+  local border = config.options.border
+  if border == nil then
+    local winborder = vim.o.winborder
+    border = (winborder and winborder ~= '') and winborder or 'rounded'
+  end
+
   local win = vim.api.nvim_open_win(buf, true, {
     relative = 'editor',
     width = width,
@@ -486,10 +507,16 @@ local function open_float(opts)
     row = row,
     col = col,
     style = 'minimal',
-    border = 'rounded',
+    border = border,
     footer = footer_text(),
     footer_pos = 'left',
   })
+
+  vim.wo[win].winhighlight =
+    'NormalFloat:PpNormal,FloatBorder:PpBorder,FloatTitle:PpTitle,FloatFooter:PpFooter'
+  if config.options.winblend ~= nil then
+    vim.wo[win].winblend = config.options.winblend
+  end
 
   state.buf, state.win = buf, win
 
@@ -510,9 +537,10 @@ local function open_float(opts)
 
   vim.api.nvim_buf_set_lines(buf, 0, -1, false, { '' })
 
-  -- Completion plugins (blink.cmp, nvim-cmp) would auto-open their popup over
-  -- the results while typing. Check package.loaded['cmp'] instead of pcall(require)
-  -- so we never scan package.path on disk when nvim-cmp is not installed.
+  -- Disable built-in ins-autocompletion (0.12+), blink.cmp, and nvim-cmp so no
+  -- popup opens over the results while typing. Check package.loaded['cmp']
+  -- instead of pcall(require) so we never scan package.path on disk.
+  vim.bo[buf].autocomplete = false
   vim.b[buf].completion = false -- blink.cmp
   local cmp = package.loaded['cmp']
   if type(cmp) == 'table' and cmp.setup and cmp.setup.buffer then
@@ -524,7 +552,7 @@ local function open_float(opts)
   -- right_gravity = false keeps it anchored at col 0: with the default (true)
   -- every keystroke pushes the extmark right and the prompt trails the query.
   vim.api.nvim_buf_set_extmark(buf, NS_PROMPT, 0, 0, {
-    virt_text = { { state.prompt, 'Comment' } },
+    virt_text = { { state.prompt, 'PpPrompt' } },
     virt_text_pos = 'inline',
     right_gravity = false,
   })
@@ -535,16 +563,10 @@ local function open_float(opts)
     callback = schedule_search,
   })
 
-  local function imap(lhs, fn)
-    vim.keymap.set('i', lhs, fn, { buffer = buf, nowait = true })
-  end
-  local function nmap(lhs, fn)
-    vim.keymap.set('n', lhs, fn, { buffer = buf, nowait = true })
-  end
   local actions = {
     ['<CR>'] = accept,
-    ['<Esc>'] = cancel,
-    ['<C-c>'] = cancel,
+    ['<Esc>'] = close_float,
+    ['<C-c>'] = close_float,
     ['<C-f>'] = cycle_mode,
     ['<C-n>'] = move_next,
     ['<C-p>'] = move_prev,
@@ -553,20 +575,20 @@ local function open_float(opts)
     ['<PageDown>'] = move_page_down,
     ['<PageUp>'] = move_page_up,
   }
+  local map_opts = { buffer = buf, nowait = true }
   for lhs, fn in pairs(actions) do
-    imap(lhs, fn)
-    nmap(lhs, fn)
+    vim.keymap.set({ 'i', 'n' }, lhs, fn, map_opts)
   end
   -- The float is insert-only. Escaping to normal mode (<C-o>, <C-\><C-n>)
   -- would allow line ops (dd, x, p...) to delete the query row, which pulls
   -- result text up into the editable query line and corrupts the picker.
-  -- Swallow the escape hatches; the nmaps above stay as a safety net.
-  imap('<C-o>', noop)
-  imap('<C-\\><C-n>', noop)
+  -- Swallow the escape hatches; the normal-mode maps above stay as a safety net.
+  vim.keymap.set('i', '<C-o>', noop, map_opts)
+  vim.keymap.set('i', '<C-\\><C-n>', noop, map_opts)
 
-  nmap('j', move_next)
-  nmap('k', move_prev)
-  nmap('q', cancel)
+  vim.keymap.set('n', 'j', move_next, map_opts)
+  vim.keymap.set('n', 'k', move_prev, map_opts)
+  vim.keymap.set('n', 'q', close_float, map_opts)
 
   -- `nvim_win_set_cursor` clamps to the last character; `startinsert!`
   -- behaves like `a` (append after the cursor). The cursor sits at the start
@@ -649,7 +671,7 @@ local function resolve_files_picker()
 
   if provider == 'dir' or provider == 'auto' then
     return function(opts)
-      vim.cmd('edit ' .. vim.fn.fnameescape(opts.cwd))
+      vim.cmd.edit({ opts.cwd, magic = { file = false } })
     end
   end
 
@@ -731,7 +753,7 @@ M._debug = {
   cycle_mode = cycle_mode,
   move_selection = move_selection,
   accept = accept,
-  cancel = cancel,
+  cancel = close_float,
   do_search = do_search,
   render = render,
   clamp_view = clamp_view,

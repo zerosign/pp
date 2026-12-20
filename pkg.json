@@ -1,0 +1,12 @@
+{
+  "name": "pp",
+  "description": "Fast repository locator and project switcher with a Rust core and a Neovim floating picker",
+  "version": "0.1.0",
+  "engines": {
+    "nvim": ">=0.13.0"
+  },
+  "scripts": {
+    "install": "scripts/pack_build.lua",
+    "update": "scripts/pack_build.lua"
+  }
+}

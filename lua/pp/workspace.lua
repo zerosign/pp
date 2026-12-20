@@ -8,7 +8,7 @@
 local util = require('pp.util')
 
 local M = {}
-local data_file = vim.fn.stdpath('data') .. '/workspaces.json'
+local data_file = vim.fs.joinpath(vim.fn.stdpath('data'), 'workspaces.json')
 
 -- In-memory state: active workspace profile per Neovim instance
 local current_profile = 'default'
@@ -33,10 +33,7 @@ local function load_data()
 end
 
 local function save_data(profiles)
-  local dir = vim.fs.dirname(data_file)
-  if vim.fn.isdirectory(dir) == 0 then
-    vim.fn.mkdir(dir, 'p')
-  end
+  vim.fs.mkdir(vim.fs.dirname(data_file), { parents = true })
 
   local file = io.open(data_file, 'w')
   if file then
@@ -54,8 +51,8 @@ end
 
 local function resolve_path(path, callback)
   if path and path ~= '' then
-    local expanded = vim.fs.normalize(vim.fn.expand(path))
-    if vim.fn.isdirectory(expanded) ~= 0 then
+    local expanded = util.expand_path(path)
+    if util.is_dir(expanded) then
       callback(expanded)
     else
       util.notify('Not a valid directory: ' .. expanded, vim.log.levels.ERROR)
@@ -64,19 +61,19 @@ local function resolve_path(path, callback)
   end
 
   local root = util.project_root(0)
-  if root and root ~= '' and vim.fn.isdirectory(root) ~= 0 then
+  if root and root ~= '' and util.is_dir(root) then
     callback(root)
   else
     vim.ui.input({
       prompt = 'Could not detect root. Enter project path: ',
-      default = vim.fn.getcwd(),
+      default = vim.uv.cwd() or vim.fn.getcwd(),
       completion = 'file',
     }, function(input_path)
       if not input_path or input_path == '' then
         return
       end
-      local expanded = vim.fs.normalize(vim.fn.expand(input_path))
-      if vim.fn.isdirectory(expanded) == 0 then
+      local expanded = util.expand_path(input_path)
+      if not util.is_dir(expanded) then
         util.notify('Not a valid directory: ' .. expanded, vim.log.levels.ERROR)
         return
       end
@@ -108,11 +105,6 @@ local function add_project_to_profile(profile_name, project_path)
     string.format("Project marked in workspace '%s': %s", profile_name, project_path),
     vim.log.levels.INFO
   )
-end
-
---- Focus existing tab page for `target_path` or open a new tab via pp.open_in_tab.
-function M.open_workspace(target_path)
-  require('pp').open_in_tab(target_path)
 end
 
 --- Create a new workspace profile.
@@ -156,7 +148,7 @@ function M.mark(path)
       table.insert(entries, name)
     end
 
-    util.select(entries, { prompt = 'Assign Project to Workspace> ' }, function(choice)
+    vim.ui.select(entries, { prompt = 'Assign Project to Workspace> ' }, function(choice)
       if not choice then
         return
       end
@@ -217,7 +209,7 @@ function M.unmark(path)
         vim.log.levels.INFO
       )
     else
-      util.select(matching, { prompt = 'Unmark Project from Workspace> ' }, function(choice)
+      vim.ui.select(matching, { prompt = 'Unmark Project from Workspace> ' }, function(choice)
         if not choice then
           return
         end
@@ -283,7 +275,7 @@ function M.remove(name)
       return
     end
 
-    util.select(entries, { prompt = 'Delete Workspace Profile> ' }, function(choice)
+    vim.ui.select(entries, { prompt = 'Delete Workspace Profile> ' }, function(choice)
       if choice then
         action(choice)
       end
@@ -303,7 +295,7 @@ function M.list()
     end
   end
 
-  util.select(entries, { prompt = 'Workspaces> ' }, function(choice)
+  vim.ui.select(entries, { prompt = 'Workspaces> ' }, function(choice)
     if not choice then
       return
     end
@@ -342,7 +334,7 @@ function M.projects()
   require('pp.picker').pick({
     items = normalized,
     prompt = string.format('Workspace (%s) > ', current_profile),
-    on_select = M.open_workspace,
+    on_select = require('pp').open_in_tab,
   })
 end
 

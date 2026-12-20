@@ -58,8 +58,24 @@ require('pp').setup({
   max_results = 200,              -- Max search results rendered per keystroke
   debounce_ms = 25,               -- Keystroke debounce delay (ms)
   lib_path = nil,                 -- Custom path to libpp_nvim.so (nil auto-detects)
+  border = nil,                   -- Float border style (nil -> vim.o.winborder or 'rounded')
+  winblend = nil,                 -- Optional float transparency (0..100)
 })
 ```
+
+### Highlights (Themeable)
+
+All picker highlight groups are defined with `default = true` and re-applied on `ColorScheme`, so your colorscheme can override any of them directly:
+
+| Highlight | Default Link | Element |
+| :--- | :--- | :--- |
+| `PpNormal` | `NormalFloat` | Floating picker background and text |
+| `PpBorder` | `FloatBorder` | Floating window border |
+| `PpTitle` | `FloatTitle` | Floating window title |
+| `PpFooter` | `FloatFooter` | Footer key hints and active mode label |
+| `PpPrompt` | `Comment` | Inline prompt virtual text |
+| `PpSelection` | `Visual` | Highlighted selected row |
+| `PpMuted` | `Comment` | `(no matches)` empty-state text |
 
 ---
 
@@ -77,7 +93,23 @@ pp index             # Build repository index once
 
 To remove: `just uninstall`.
 
-### 2. Neovim Plugin Installation (`lazy.nvim`)
+### 2. Neovim Plugin Installation
+
+Requires **Neovim >= 0.13.0** (tested on **0.14.x**).
+
+#### Built-in `vim.pack`
+
+`pp` ships a [pkg.json](pkg.json) manifest (`vim.pack-manifest`), so `vim.pack` builds `libpp_nvim.so` automatically on install and `:packupdate pp`:
+
+```lua
+vim.pack.add({
+  'https://github.com/zerosign/pp',
+})
+
+require('pp').setup({})
+```
+
+#### `lazy.nvim`
 
 ```lua
 -- ~/.config/nvim/lua/plugins/pp.lua
@@ -92,7 +124,7 @@ return {
 }
 ```
 
-On installation or update, `lazy.nvim` executes `build_native()` to compile `libpp_nvim.so` tuned specifically for your CPU (`-C target-cpu=native`). If `cargo` is unavailable or the library is missing, `pp.nvim` automatically falls back to `vim.ui.select` — so it uses whatever picker you have configured (e.g. snacks).
+On installation or update, `build_native()` compiles `libpp_nvim.so` tuned specifically for your CPU (`-C target-cpu=native`). If `cargo` is unavailable or the library is missing, `pp.nvim` automatically falls back to `vim.ui.select` — so it uses whatever picker you have configured (e.g. snacks).
 
 ---
 
@@ -102,7 +134,7 @@ On installation or update, `lazy.nvim` executes `build_native()` to compile `lib
 just build-nvim-native    # Build FFI cdylib (native) -> build/libpp_nvim.so
 just nvim-portable        # Build FFI cdylib (portable x86-64)
 just clippy               # Run pedantic clippy lints
-cargo test --workspace    # Run all Rust unit and integration tests (22 tests)
+cargo test --workspace    # Run all Rust unit and integration tests (23 tests)
 just test-lua             # Run sandboxed Lua tests and LuaJIT trace audits
 ```
 

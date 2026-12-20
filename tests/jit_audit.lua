@@ -57,6 +57,7 @@ end
 function api.nvim_get_hl()
   return { link = 'Visual' }
 end
+function api.nvim_set_hl() end
 function api.nvim_create_autocmd() end
 function api.nvim_create_augroup()
   AUG_ID = AUG_ID + 1
@@ -76,6 +77,9 @@ _G.vim = {
     new_timer = function()
       return { start = noop, stop = noop }
     end,
+    fs_stat = function()
+      return { type = 'file' }
+    end,
   },
   schedule_wrap = identity,
   schedule = identity,
@@ -87,6 +91,11 @@ _G.vim = {
     end,
   }),
   bo = setmetatable({}, {
+    __index = function()
+      return {}
+    end,
+  }),
+  wo = setmetatable({}, {
     __index = function()
       return {}
     end,

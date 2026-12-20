@@ -14,13 +14,31 @@ local function assert(cond, msg)
   end
 end
 
--- Highlight must be defined (linked to Visual by the plugin).
-local ok, hl = pcall(api.nvim_get_hl, 0, { name = 'PpSelection' })
-assert(ok and hl and next(hl) ~= nil, 'PpSelection highlight defined')
+-- Themeable highlight groups must all be defined by the plugin.
+for _, name in ipairs({
+  'PpNormal',
+  'PpBorder',
+  'PpTitle',
+  'PpFooter',
+  'PpPrompt',
+  'PpSelection',
+  'PpMuted',
+}) do
+  local ok, hl = pcall(api.nvim_get_hl, 0, { name = name })
+  assert(ok and hl and next(hl) ~= nil, name .. ' highlight defined')
+end
 
 picker.pick({ prompt = 'sel> ', on_select = function() end })
 local st = picker._debug.state
 assert(st.win and api.nvim_win_is_valid(st.win), 'picker open')
+assert(
+  vim.wo[st.win].winhighlight:find('NormalFloat:PpNormal', 1, true),
+  'picker window uses PpNormal winhighlight'
+)
+assert(
+  vim.wo[st.win].winhighlight:find('FloatBorder:PpBorder', 1, true),
+  'picker window uses PpBorder winhighlight'
+)
 if st.timer then
   st.timer:stop()
 end
