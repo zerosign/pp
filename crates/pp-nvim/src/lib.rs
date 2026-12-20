@@ -2,7 +2,9 @@
 //! search functions to Neovim (`pp_search`, `pp_string_free`, `pp_refresh`),
 //! called from `LuaJIT` via `ffi.load`.
 
-pub use pp::{Config, Result, cache_paths, get_cache_path, get_config_path, load_config};
+pub use pp::{
+    Config, Error, Result, cache_db_path, cache_paths, get_cache_path, get_config_path, load_config,
+};
 
 /// FFI bridge for Neovim.
 ///
@@ -19,42 +21,43 @@ pub mod ffi {
     use std::sync::{OnceLock, PoisonError, RwLock};
     use std::time::SystemTime;
 
-    struct State {
-        cache: Option<pp::Cache>,
-        /// mtime of `pp.cache` when `cache` was mapped.
-        db_mtime: Option<SystemTime>,
+    enum CacheSlot {
+        Unloaded,
+        Loaded {
+            cache: pp::Cache,
+            /// mtime of `pp.cache` when `cache` was mapped.
+            mtime: Option<SystemTime>,
+        },
     }
 
-    fn state() -> &'static RwLock<State> {
-        static STATE: OnceLock<RwLock<State>> = OnceLock::new();
+    impl CacheSlot {
+        fn get(&self, mtime: Option<SystemTime>) -> Option<&pp::Cache> {
+            match self {
+                Self::Loaded {
+                    cache,
+                    mtime: cached_mtime,
+                } if *cached_mtime == mtime => Some(cache),
+                _ => None,
+            }
+        }
 
-        STATE.get_or_init(|| {
-            RwLock::new(State {
-                cache: None,
-                // Sentinel: guarantees a load on the first call even when the
-                // index file does not exist yet.
-                db_mtime: Some(SystemTime::UNIX_EPOCH),
-            })
-        })
+        fn store(&mut self, cache: pp::Cache, mtime: Option<SystemTime>) -> &pp::Cache {
+            *self = Self::Loaded { cache, mtime };
+            let Self::Loaded { cache, .. } = self else {
+                unreachable!("just stored Loaded");
+            };
+            cache
+        }
     }
 
-    fn read_state() -> std::sync::RwLockReadGuard<'static, State> {
-        state().read().unwrap_or_else(PoisonError::into_inner)
-    }
-
-    fn write_state() -> std::sync::RwLockWriteGuard<'static, State> {
-        state().write().unwrap_or_else(PoisonError::into_inner)
+    fn slot() -> &'static RwLock<CacheSlot> {
+        static SLOT: OnceLock<RwLock<CacheSlot>> = OnceLock::new();
+        SLOT.get_or_init(|| RwLock::new(CacheSlot::Unloaded))
     }
 
     fn index_mtime() -> Option<SystemTime> {
-        let (_, db_path) = pp::cache_paths().ok()?;
+        let db_path = pp::cache_db_path().ok()?;
         fs::metadata(db_path).ok()?.modified().ok()
-    }
-
-    fn open_cache() -> Result<pp::Cache> {
-        let config = pp::load_config();
-        let (cache_dir, db_path) = pp::cache_paths()?;
-        pp::get_repos(&config, &cache_dir, &db_path, false)
     }
 
     /// Run `f` against the borrowed repository paths from the mapped cache,
@@ -62,30 +65,16 @@ pub mod ffi {
     fn with_repos<T>(f: impl FnOnce(&[&str]) -> T) -> Result<T> {
         let current = index_mtime();
         {
-            let guard = read_state();
-            if guard.db_mtime == current
-                && let Some(ref cache) = guard.cache
-            {
-                let paths = cache.paths();
-                return Ok(f(&paths));
+            let guard = slot().read().unwrap_or_else(PoisonError::into_inner);
+            if let Some(cache) = guard.get(current) {
+                return Ok(f(&cache.paths()));
             }
         }
 
-        let loaded = open_cache()?;
-        let mut guard = write_state();
-        guard.db_mtime = index_mtime();
-        guard.cache = Some(loaded);
-        let paths = guard.cache.as_ref().expect("just stored").paths();
-        Ok(f(&paths))
-    }
-
-    fn mode_from_int(mode: i32) -> pp::SearchMode {
-        match mode {
-            1 => pp::SearchMode::Prefix,
-            2 => pp::SearchMode::Fuzzy,
-            3 => pp::SearchMode::Subseq,
-            _ => pp::SearchMode::Substring,
-        }
+        let loaded = pp::open_repos(false)?;
+        let mut guard = slot().write().unwrap_or_else(PoisonError::into_inner);
+        let cache = guard.store(loaded, index_mtime());
+        Ok(f(&cache.paths()))
     }
 
     /// Search the cached repository list.
@@ -115,9 +104,9 @@ pub mod ffi {
         let result = (|| -> Result<String> {
             let query = unsafe { CStr::from_ptr(query) }
                 .to_str()
-                .map_err(|err| format!("invalid UTF-8 query: {err}"))?;
+                .map_err(|err| pp::Error::InvalidCache(format!("invalid UTF-8 query: {err}")))?;
 
-            let search_mode = mode_from_int(mode);
+            let search_mode = pp::SearchMode::from_code(mode);
             let max_items = usize::try_from(limit).ok().filter(|n| *n > 0);
             with_repos(|paths| {
                 pp::search_matches(paths, query, search_mode, distance, max_items).join("\n")
@@ -149,11 +138,10 @@ pub mod ffi {
     /// Returns 1 on success, 0 on failure.
     #[unsafe(no_mangle)]
     pub extern "C" fn pp_refresh() -> i32 {
-        match open_cache() {
+        match pp::open_repos(false) {
             Ok(cache) => {
-                let mut guard = write_state();
-                guard.cache = Some(cache);
-                guard.db_mtime = index_mtime();
+                let mut guard = slot().write().unwrap_or_else(PoisonError::into_inner);
+                guard.store(cache, index_mtime());
                 1
             }
             Err(_) => 0,
@@ -165,31 +153,48 @@ pub mod ffi {
 mod tests {
     use super::*;
     use std::ffi::{CStr, CString};
+    use std::path::PathBuf;
+
+    struct TempDir(PathBuf);
+
+    impl TempDir {
+        fn new(tag: &str) -> Self {
+            let path = std::env::temp_dir().join(format!("pp-{tag}-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&path);
+            std::fs::create_dir_all(&path).unwrap();
+            Self(path)
+        }
+    }
+
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
 
     /// Exercises the exported FFI entry points with real raw pointers against
     /// a small throwaway index. Single test because the FFI cache is
     /// process-global and reads XDG env vars on first use.
     #[test]
     fn ffi_search_roundtrip() {
-        let dir = std::env::temp_dir().join(format!("pp-ffi-test-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        let cache = dir.join("cache");
+        let dir = TempDir::new("ffi-test");
+        let cache = dir.0.join("cache");
         let db = cache.join("pp").join("pp.cache");
 
         // One fake repository under a temp root.
-        let repo_dir = dir.join("repos").join("alpha-project");
+        let repo_dir = dir.0.join("repos").join("alpha-project");
         std::fs::create_dir_all(&repo_dir).unwrap();
         let repo_path = repo_dir.to_string_lossy().into_owned();
 
         // Write the cache directly (rather than pp::reindex) so the test owns
         // the exact repository list without a live scan.
-        pp::write_cache(db.parent().unwrap(), &db, &[repo_path]).unwrap();
+        pp::write_cache(&db, &[repo_path]).unwrap();
 
         // SAFETY: the test process owns these env vars; no other thread reads
         // them before the FFI cache is initialised below.
         unsafe {
             std::env::set_var("XDG_CACHE_HOME", &cache);
-            std::env::set_var("XDG_CONFIG_HOME", dir.join("config"));
+            std::env::set_var("XDG_CONFIG_HOME", dir.0.join("config"));
         }
 
         // Round trip: raw pointer in -> NUL-terminated string out -> freed.
@@ -218,7 +223,5 @@ mod tests {
 
         // Refresh forces a reload and reports success.
         assert_eq!(ffi::pp_refresh(), 1);
-
-        let _ = std::fs::remove_dir_all(&dir);
     }
 }

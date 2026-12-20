@@ -8,8 +8,15 @@
 
 use console::{Key, Term, style};
 use fuzzy_matcher::{FuzzyMatcher, skim::SkimMatcherV2};
+use std::fmt::Write as _;
 use std::io::{self, Write};
 use usage::{Args, Cli, Subcommands, ValueEnum};
+
+/// Begin/end synchronized update (DEC private mode 2026) and ANSI line clears.
+const SYNC_BEGIN: &str = "\x1b[?2026h";
+const SYNC_END: &str = "\x1b[?2026l";
+const CLEAR_TO_EOL: &str = "\x1b[K";
+const CLEAR_BELOW: &str = "\x1b[J";
 
 /// Fast repository locator
 #[derive(Cli)]
@@ -119,16 +126,161 @@ fn score_path(matcher: &SkimMatcherV2, path: &str, query: &str) -> Option<(i64, 
         return matcher.fuzzy_match(path, query).map(|score| (score, 0));
     }
 
-    let components = path.split('/').filter(|part| !part.is_empty());
-    let count = components.clone().count();
-    components
+    path.rsplit('/')
+        .filter(|part| !part.is_empty())
         .enumerate()
-        .filter_map(|(index, part)| {
-            matcher
-                .fuzzy_match(part, query)
-                .map(|score| (score, count - 1 - index))
-        })
+        .filter_map(|(depth, part)| matcher.fuzzy_match(part, query).map(|score| (score, depth)))
         .max_by_key(|&(score, depth)| (score, std::cmp::Reverse(depth)))
+}
+
+/// RAII guard restoring terminal cursor visibility even on early error return.
+struct CursorGuard<'a>(&'a Term);
+
+impl<'a> CursorGuard<'a> {
+    fn hide(term: &'a Term) -> io::Result<Self> {
+        term.hide_cursor()?;
+        Ok(Self(term))
+    }
+}
+
+impl Drop for CursorGuard<'_> {
+    fn drop(&mut self) {
+        let _ = self.0.show_cursor();
+    }
+}
+
+enum KeyOutcome {
+    Continue,
+    Cancel,
+    Pick(usize),
+}
+
+struct PickerState<'a> {
+    items: &'a [&'a str],
+    matcher: SkimMatcherV2,
+    query: String,
+    // Only re-run the matcher when the query changed; arrow keys just redraw.
+    last_query: Option<String>,
+    filtered: Vec<(usize, (i64, usize))>,
+    selected: usize,
+}
+
+impl<'a> PickerState<'a> {
+    fn new(items: &'a [&'a str]) -> Self {
+        Self {
+            items,
+            matcher: SkimMatcherV2::default(),
+            query: String::new(),
+            last_query: None,
+            filtered: Vec::with_capacity(items.len()),
+            selected: 0,
+        }
+    }
+
+    fn refresh_filter(&mut self) {
+        if self.last_query.as_deref() != Some(self.query.as_str()) {
+            self.filtered.clear();
+            if self.query.is_empty() {
+                self.filtered
+                    .extend((0..self.items.len()).map(|index| (index, (0, 0))));
+            } else {
+                self.filtered
+                    .extend(self.items.iter().enumerate().filter_map(|(index, item)| {
+                        score_path(&self.matcher, item, &self.query).map(|key| (index, key))
+                    }));
+                self.filtered
+                    .sort_unstable_by_key(|&(index, (score, depth))| {
+                        (std::cmp::Reverse(score), depth, index)
+                    });
+            }
+            self.last_query = Some(self.query.clone());
+        }
+
+        if self.filtered.is_empty() {
+            self.selected = 0;
+        } else if self.selected >= self.filtered.len() {
+            self.selected = self.filtered.len() - 1;
+        }
+    }
+
+    fn handle_key(&mut self, key: &Key, page_rows: usize) -> KeyOutcome {
+        let has_results = !self.filtered.is_empty();
+        match *key {
+            Key::Enter if has_results => return KeyOutcome::Pick(self.filtered[self.selected].0),
+            Key::Escape => return KeyOutcome::Cancel,
+            Key::ArrowUp if has_results => self.selected = self.selected.saturating_sub(1),
+            Key::ArrowDown if has_results => {
+                self.selected = (self.selected + 1).min(self.filtered.len() - 1);
+            }
+            Key::PageUp if has_results => self.selected = self.selected.saturating_sub(page_rows),
+            Key::PageDown if has_results => {
+                self.selected = (self.selected + page_rows).min(self.filtered.len() - 1);
+            }
+            Key::Home if has_results => self.selected = 0,
+            Key::End if has_results => self.selected = self.filtered.len() - 1,
+            Key::Backspace => {
+                self.query.pop();
+                self.selected = 0;
+            }
+            Key::Char(ch) if !ch.is_control() => {
+                self.query.push(ch);
+                self.selected = 0;
+            }
+            _ => {}
+        }
+        KeyOutcome::Continue
+    }
+
+    fn render(
+        &self,
+        term: &Term,
+        frame: &mut String,
+        drawn: &mut usize,
+        rows: usize,
+        width: usize,
+    ) -> io::Result<()> {
+        let start = self.selected.saturating_sub(rows - 1);
+        let end = (start + rows).min(self.filtered.len());
+
+        // Compose the whole frame in memory and emit it with a single write.
+        // Rows are overwritten in place (`CLEAR_TO_EOL` trims leftovers) rather
+        // than blanked first, and wrapped in synchronized-output markers
+        // (DEC 2026) so no half-drawn state is shown.
+        frame.clear();
+        frame.push_str(SYNC_BEGIN);
+        if *drawn > 0 {
+            let _ = write!(frame, "\x1b[{drawn}A");
+        }
+        let _ = writeln!(
+            frame,
+            "\r{} repo {}{CLEAR_TO_EOL}",
+            style("?").green(),
+            style(console::truncate_str(
+                &self.query,
+                width.saturating_sub(5),
+                "…"
+            ))
+            .cyan()
+        );
+        *drawn = 1;
+        for (offset, &(index, _)) in self.filtered[start..end].iter().enumerate() {
+            let marker = if start + offset == self.selected {
+                style("❯").cyan()
+            } else {
+                style(" ")
+            };
+            let _ = writeln!(
+                frame,
+                "{marker} {}{CLEAR_TO_EOL}",
+                console::truncate_str(self.items[index], width, "…")
+            );
+            *drawn += 1;
+        }
+        frame.push_str(CLEAR_BELOW);
+        frame.push_str(SYNC_END);
+        term.write_str(frame)?;
+        term.flush()
+    }
 }
 
 /// Interactive fuzzy repository selector over borrowed paths.
@@ -136,122 +288,37 @@ fn score_path(matcher: &SkimMatcherV2, path: &str, query: &str) -> Option<(i64, 
 /// Hand-rolled on `console` + `fuzzy-matcher` (rather than `dialoguer`) so the
 /// candidate strings are borrowed straight out of the [`pp::Cache`] mapping:
 /// nothing is cloned and the returned index maps exactly back into `items`.
-/// Matching runs per path component (see [`score_path`]) so a query can name
-/// any directory along the way, not just the repo's own name.
 fn pick_repo(items: &[&str]) -> io::Result<Option<usize>> {
-    use std::fmt::Write as _;
-
-    /// Begin/end synchronized update (DEC private mode 2026).
-    const SYNC_BEGIN: &str = "\x1b[?2026h";
-    const SYNC_END: &str = "\x1b[?2026l";
-
     let term = Term::stderr();
-    let matcher = SkimMatcherV2::default();
-    let mut query = String::new();
-    let mut selected = 0usize;
-    let mut filtered: Vec<(usize, (i64, usize))> = Vec::with_capacity(items.len());
+    let _cursor = CursorGuard::hide(&term)?;
+    let mut state = PickerState::new(items);
     let mut frame = String::new();
     let mut drawn = 0usize;
-    // Only re-run the matcher when the query changed; arrow keys just redraw.
-    let mut last_query: Option<String> = None;
 
-    term.hide_cursor()?;
     let result = loop {
-        if last_query.as_deref() != Some(query.as_str()) {
-            filtered.clear();
-            if query.is_empty() {
-                filtered.extend((0..items.len()).map(|index| (index, (0, 0))));
-            } else {
-                filtered.extend(items.iter().enumerate().filter_map(|(index, item)| {
-                    score_path(&matcher, item, &query).map(|key| (index, key))
-                }));
-                filtered.sort_unstable_by_key(|&(index, (score, depth))| {
-                    (std::cmp::Reverse(score), depth, index)
-                });
-            }
-            last_query = Some(query.clone());
-        }
-
-        if filtered.is_empty() {
-            selected = 0;
-        } else if selected >= filtered.len() {
-            selected = filtered.len() - 1;
-        }
+        state.refresh_filter();
 
         let (term_rows, term_cols) = term.size();
         // One row is the prompt, one is kept free for the final newline.
         let rows = (term_rows as usize).saturating_sub(2).max(1);
-        // Rows must never wrap, or the `drawn` line count desyncs from the
-        // screen; reserve two columns for the selection marker.
+        // Rows must never wrap, or `drawn` desyncs from the screen; reserve two
+        // columns for the selection marker.
         let width = (term_cols as usize).saturating_sub(2).max(1);
-        let start = selected.saturating_sub(rows - 1);
-        let end = (start + rows).min(filtered.len());
 
-        // Compose the whole frame in memory and emit it with a single write.
-        // Rows are overwritten in place (`\x1b[K` trims leftovers) rather
-        // than blanked first, and the frame is wrapped in synchronized-output
-        // markers (DEC 2026, honoured by tmux ≥ 3.4 and most modern
-        // terminals, ignored elsewhere) so no half-drawn state is shown.
-        frame.clear();
-        frame.push_str(SYNC_BEGIN);
-        if drawn > 0 {
-            let _ = write!(frame, "\x1b[{drawn}A");
-        }
-        let _ = writeln!(
-            frame,
-            "\r{} repo {}\x1b[K",
-            style("?").green(),
-            style(console::truncate_str(&query, width.saturating_sub(5), "…")).cyan()
-        );
-        drawn = 1;
-        for (offset, &(index, _)) in filtered[start..end].iter().enumerate() {
-            let marker = if start + offset == selected {
-                style("❯").cyan()
-            } else {
-                style(" ")
-            };
-            let _ = writeln!(
-                frame,
-                "{marker} {}\x1b[K",
-                console::truncate_str(items[index], width, "…")
-            );
-            drawn += 1;
-        }
-        // Drop rows left over from a taller previous frame.
-        frame.push_str("\x1b[J");
-        frame.push_str(SYNC_END);
-        term.write_str(&frame)?;
-        term.flush()?;
+        state.render(&term, &mut frame, &mut drawn, rows, width)?;
 
-        match term.read_key()? {
-            Key::Enter if !filtered.is_empty() => break Some(filtered[selected].0),
-            Key::Escape => break None,
-            Key::ArrowUp if !filtered.is_empty() => selected = selected.saturating_sub(1),
-            Key::ArrowDown if !filtered.is_empty() => {
-                selected = (selected + 1).min(filtered.len() - 1);
-            }
-            Key::PageUp if !filtered.is_empty() => selected = selected.saturating_sub(rows),
-            Key::PageDown if !filtered.is_empty() => {
-                selected = (selected + rows).min(filtered.len() - 1);
-            }
-            Key::Home if !filtered.is_empty() => selected = 0,
-            Key::End if !filtered.is_empty() => selected = filtered.len() - 1,
-            Key::Backspace => {
-                query.pop();
-                selected = 0;
-            }
-            Key::Char(ch) if !ch.is_control() => {
-                query.push(ch);
-                selected = 0;
-            }
-            _ => {}
+        match state.handle_key(&term.read_key()?, rows) {
+            KeyOutcome::Continue => {}
+            KeyOutcome::Cancel => break None,
+            KeyOutcome::Pick(index) => break Some(index),
         }
     };
 
     if drawn > 0 {
-        term.write_str(&format!("{SYNC_BEGIN}\x1b[{drawn}A\r\x1b[J{SYNC_END}"))?;
+        term.write_str(&format!(
+            "{SYNC_BEGIN}\x1b[{drawn}A\r{CLEAR_BELOW}{SYNC_END}"
+        ))?;
     }
-    term.show_cursor()?;
     Ok(result)
 }
 
@@ -266,7 +333,17 @@ fn print_lines<'a>(lines: impl Iterator<Item = &'a str>) -> io::Result<()> {
     handle.flush()
 }
 
-fn run() -> Result<(), Box<dyn std::error::Error>> {
+fn open_repos_cli(no_cache: bool) -> pp::Result<pp::Cache> {
+    let config = pp::load_config();
+    let db_path = pp::cache_db_path()?;
+    pp::get_repos_with(&config, &db_path, no_cache, |reason| match reason {
+        pp::RebuildReason::Missing => eprintln!("Scanning repositories to build cache..."),
+        pp::RebuildReason::Stale => eprintln!("Cache is stale, rebuilding..."),
+        pp::RebuildReason::Unreadable => eprintln!("Cache is unreadable, rebuilding..."),
+    })
+}
+
+fn run() -> pp::Result<()> {
     // `parse()` renders help/version and clap-shaped diagnostics itself,
     // exiting the way clap does (2 on a parse failure).
     let pp = Pp::parse();
@@ -277,8 +354,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             io::stdout().write_all(script.as_bytes())?;
         }
         Some(Command::Clear) => {
-            let (_, db_path) = pp::cache_paths()?;
-
+            let db_path = pp::cache_db_path()?;
             if db_path.exists() {
                 std::fs::remove_file(&db_path)?;
                 eprintln!("Cache cleared.");
@@ -286,22 +362,20 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         }
         Some(Command::Index) => {
             let config = pp::load_config();
-            let (cache_dir, db_path) = pp::cache_paths()?;
-
-            pp::reindex(&config, &cache_dir, &db_path)?;
+            let db_path = pp::cache_db_path()?;
+            eprintln!("Scanning repositories to build cache...");
+            let stats = pp::reindex(&config, &db_path)?;
+            eprintln!(
+                "Cached {} repositories in {:.2?}.",
+                stats.count, stats.elapsed
+            );
         }
         Some(Command::List) => {
-            let config = pp::load_config();
-            let (cache_dir, db_path) = pp::cache_paths()?;
-            let cache = pp::get_repos(&config, &cache_dir, &db_path, pp.no_cache)?;
-
+            let cache = open_repos_cli(pp.no_cache)?;
             print_lines(cache.paths().into_iter())?;
         }
         Some(Command::Search(search)) => {
-            let config = pp::load_config();
-            let (cache_dir, db_path) = pp::cache_paths()?;
-            let cache = pp::get_repos(&config, &cache_dir, &db_path, pp.no_cache)?;
-
+            let cache = open_repos_cli(pp.no_cache)?;
             let paths = cache.paths();
             let results = pp::search_matches(
                 &paths,
@@ -310,14 +384,10 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                 search.distance,
                 search.limit,
             );
-
             print_lines(results.into_iter())?;
         }
         None => {
-            let config = pp::load_config();
-            let (cache_dir, db_path) = pp::cache_paths()?;
-            let cache = pp::get_repos(&config, &cache_dir, &db_path, pp.no_cache)?;
-
+            let cache = open_repos_cli(pp.no_cache)?;
             if cache.is_empty() {
                 eprintln!("No repositories found. Run `pp index` to build the cache.");
                 return Ok(());
@@ -336,15 +406,11 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
 fn main() {
     if let Err(err) = run() {
         // Piping to `head`/`tail` closes stdout early; that is not an error.
-        if err
-            .downcast_ref::<io::Error>()
-            .is_some_and(|io_err| io_err.kind() == io::ErrorKind::BrokenPipe)
-        {
+        if err.is_broken_pipe() {
             return;
         }
 
         eprintln!("Error: {err}");
-
         std::process::exit(1);
     }
 }
